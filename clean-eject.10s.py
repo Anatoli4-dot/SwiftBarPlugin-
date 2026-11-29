@@ -400,13 +400,13 @@ def clean_volume(root_fd, mode, path, report):
 
 
 # This fixed program is passed to an isolated Python process. Only this code and
-# Apple's mdutil run as administrator, and the target is checked after authorization.
-SPOTLIGHT_ADMIN_HELPER = """
+# Apple's mdutil run as administrator. The helper checks device metadata without
+# opening the volume, since the authorization process has its own privacy context.
+SPOTLIGHT_ADMIN_HELPER = r"""
 import json
 import os
 import plistlib
 import re
-import stat
 import subprocess
 import sys
 
@@ -415,23 +415,12 @@ def read_plist(*command):
     return plistlib.loads(subprocess.check_output(command, stderr=subprocess.PIPE, timeout=15))
 
 
-def index_exists(fd, name, expected_device):
-    try:
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISDIR(info.st_mode) or info.st_dev != expected_device:
-        raise ValueError("Папка індексу змінилася.")
-    return True
-
-
 def remove_index(disk, disk_registration, target):
-    volume, volume_registration, mount, index, expected_device = target
+    volume, volume_registration, mount, expected_device = target
     if (not re.fullmatch(r"disk[0-9]+", disk)
             or not re.fullmatch(r"disk[0-9]+(?:s[0-9]+)*", volume)
             or os.path.dirname(mount) != "/Volumes"
-            or os.path.basename(mount) in {"", ".", ".."}
-            or index.lower() != ".spotlight-v100"):
+            or os.path.basename(mount) in {"", ".", ".."}):
         raise ValueError("Непідтримувана точка монтування або ідентифікатор.")
     external = read_plist("/usr/sbin/diskutil", "list", "-plist", "external", "physical")
     if not any(item.get("DeviceIdentifier") == disk for item in external["AllDisksAndPartitions"]):
@@ -441,26 +430,20 @@ def remove_index(disk, disk_registration, target):
             or info.get("WritableVolume") is not True):
         raise ValueError("Том або його точка монтування змінилися.")
 
-    fd = os.open(mount, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if os.fstat(fd).st_dev != expected_device or os.stat("/dev/" + volume).st_rdev != expected_device:
-            raise ValueError("Точка монтування тому змінилася.")
-        media = read_plist("/usr/sbin/ioreg", "-p", "IOService", "-r", "-c", "IOMedia", "-d", "1", "-a")
-        registrations = {item.get("BSD Name"): item.get("IORegistryEntryID") for item in media}
-        if (not disk_registration or not volume_registration
-                or registrations.get(disk) != disk_registration
-                or registrations.get(volume) != volume_registration):
-            raise ValueError("Під’єднаний пристрій або том змінився.")
-        if not index_exists(fd, index, expected_device):
-            return ""
-        result = subprocess.run(["/usr/bin/mdutil", "-X", mount], capture_output=True,
-                                text=True, errors="replace", timeout=60)
-        if index_exists(fd, index, expected_device):
-            detail = (result.stderr or result.stdout).strip()
-            raise ValueError("macOS залишила папку індексу." + (" " + detail if detail else ""))
-        return ""
-    finally:
-        os.close(fd)
+    if os.stat("/dev/" + volume).st_rdev != expected_device:
+        raise ValueError("Номер пристрою тому змінився.")
+    media = read_plist("/usr/sbin/ioreg", "-p", "IOService", "-r", "-c", "IOMedia", "-d", "1", "-a")
+    registrations = {item.get("BSD Name"): item.get("IORegistryEntryID") for item in media}
+    if (not disk_registration or not volume_registration
+            or registrations.get(disk) != disk_registration
+            or registrations.get(volume) != volume_registration):
+        raise ValueError("Під’єднаний пристрій або том змінився.")
+    result = subprocess.run(["/usr/bin/mdutil", "-X", mount], capture_output=True,
+                            text=True, errors="replace", timeout=60)
+    detail = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part.strip())
+    if result.returncode:
+        return False, f"mdutil завершився з кодом {result.returncode}. {detail}".strip()
+    return True, detail
 
 
 disk, disk_registration, targets = json.loads(sys.argv[1])
@@ -469,7 +452,7 @@ for target in targets:
     try:
         results.append(remove_index(disk, disk_registration, target))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        results.append(str(error))
+        results.append((False, f"Не вдалося підготувати або виконати mdutil. {error}"))
 print(json.dumps(results))
 """
 
@@ -483,13 +466,16 @@ def remove_protected_spotlight(disk, roots, report):
         if not disk.registration or not volume.registration:
             report.add(os.path.join(volume.mount, index), "Не вдалося перевірити ідентичність пристрою.")
             continue
-        targets.append((volume.identifier, volume.registration, volume.mount, index, os.fstat(root).st_dev))
+        targets.append((volume, root, index))
     if not targets:
         return
 
     command = shlex.join([
         "/usr/bin/python3", "-I", "-S", "-c", SPOTLIGHT_ADMIN_HELPER,
-        json.dumps([disk.identifier, disk.registration, targets]),
+        json.dumps([disk.identifier, disk.registration, [
+            (volume.identifier, volume.registration, volume.mount, os.fstat(root).st_dev)
+            for volume, root, _ in targets
+        ]]),
     ])
     script = """
 on run argv
@@ -505,22 +491,32 @@ end run
                                 text=True, capture_output=True, check=True)
         response = result.stdout.strip()
         if response == "cancel":
-            errors = ["Запит адміністратора скасовано."] * len(targets)
+            outcomes = [(False, "Запит адміністратора скасовано.")] * len(targets)
         else:
-            errors = json.loads(response)
-            if not isinstance(errors, list) or len(errors) != len(targets) or any(
-                not isinstance(error, str) for error in errors
+            outcomes = json.loads(response)
+            if not isinstance(outcomes, list) or len(outcomes) != len(targets) or any(
+                not isinstance(outcome, list) or len(outcome) != 2
+                or not isinstance(outcome[0], bool) or not isinstance(outcome[1], str)
+                for outcome in outcomes
             ):
                 raise ValueError("Не вдалося прочитати результат видалення індексу.")
     except subprocess.CalledProcessError as error:
         reason = error.stderr.strip() if error.stderr else str(error)
-        errors = [f"Не вдалося отримати права адміністратора або запустити mdutil. {reason}"] * len(targets)
+        outcomes = [(False, f"Не вдалося отримати права адміністратора або запустити mdutil. {reason}")] * len(targets)
     except (OSError, ValueError) as error:
-        errors = [str(error)] * len(targets)
+        outcomes = [(False, str(error))] * len(targets)
 
-    for (_, _, mount, index, _), error in zip(targets, errors):
-        if error:
-            report.add(os.path.join(mount, index), error)
+    for (volume, root, index), (completed, detail) in zip(targets, outcomes):
+        if completed:
+            try:
+                os.stat(index, dir_fd=root, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                detail = f"Не вдалося перевірити результат mdutil: {error.strerror or error}"
+            else:
+                detail = f"mdutil залишив папку індексу. {detail}".strip()
+        report.add(os.path.join(volume.mount, index), detail)
 
 
 def eject_disk(identifier, token):
