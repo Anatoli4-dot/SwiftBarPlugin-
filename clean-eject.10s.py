@@ -3,6 +3,7 @@
 # <swiftbar.refreshOnOpen>true</swiftbar.refreshOnOpen>
 # <swiftbar.runInBash>false</swiftbar.runInBash>
 
+import errno
 import fcntl
 import hashlib
 import os
@@ -12,7 +13,7 @@ import stat
 import subprocess
 import sys
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -45,6 +46,17 @@ class Disk:
     token: str
     volumes: tuple[Volume, ...]
     unavailable: str
+
+
+@dataclass
+class CleanupReport:
+    skipped: int = 0
+    examples: list[str] = field(default_factory=list)
+
+    def add(self, path, error):
+        self.skipped += 1
+        if len(self.examples) < 4:
+            self.examples.append(f"{path}: {error.strerror or error}")
 
 
 def diskutil(*arguments, plist=True):
@@ -82,8 +94,10 @@ def discover():
     disks = {}
     for candidate in external:
         identifier = candidate["DeviceIdentifier"]
-        if (not re.fullmatch(r"disk[0-9]+", identifier)
-                or identifier not in physical or identifier not in registrations):
+        if not re.fullmatch(r"disk[0-9]+", identifier):
+            continue
+        if identifier not in physical or identifier not in registrations:
+            disks[identifier] = Disk(identifier, "", (), "macOS ще не надала повні дані про пристрій.")
             continue
         members = partitions(physical[identifier])
         member_ids = {member["DeviceIdentifier"] for member in members}
@@ -100,7 +114,7 @@ def discover():
             mapped_stores.update(stores)
             entries.extend(container["APFSVolumes"])
 
-        if any(
+        if not unavailable and any(
             entry.get("Content", "").startswith(("Apple_CoreStorage", "Apple_RAID"))
             or (entry.get("Content", "").startswith("Apple_APFS")
                 and entry["DeviceIdentifier"] not in mapped_stores)
@@ -115,8 +129,6 @@ def discover():
              for entry in entries if entry.get("MountPoint")),
             key=lambda volume: volume.identifier,
         ))
-        if not volumes and not unavailable:
-            continue
         identity = (registrations[identifier], volumes)
         token = hashlib.sha256(repr(identity).encode()).hexdigest()
         disks[identifier] = Disk(identifier, token, volumes, unavailable)
@@ -125,6 +137,27 @@ def discover():
 
 def menu_title(value):
     return " ".join(value.replace("|", "｜").splitlines())
+
+
+def supported_mount(volume):
+    return (os.path.dirname(volume.mount) == "/Volumes"
+            and re.fullmatch(r"disk[0-9]+(?:s[0-9]+)*", volume.identifier) is not None)
+
+
+def cleanup_block_reason(disk):
+    if not disk.volumes:
+        return "Немає змонтованих томів. Диск може бути заблокований або незмонтований."
+    for volume in disk.volumes:
+        if not supported_mount(volume):
+            return f"Непідтримувана точка монтування: {volume.mount}."
+        try:
+            if os.statvfs(volume.mount).f_flag & os.ST_RDONLY:
+                return f"Том {volume.name} доступний лише для читання."
+            if not os.access(volume.mount, os.W_OK):
+                return f"Том {volume.name} недоступний для запису."
+        except OSError as error:
+            return f"Не вдалося перевірити доступ до тому {volume.name}: {error.strerror or error}"
+    return ""
 
 
 def action_error_path():
@@ -186,18 +219,26 @@ def show_menu():
     if discovery_error:
         print(f"Не вдалося виявити зовнішні диски. {menu_title(discovery_error)}")
     if action_error:
-        print(f"Останній збій · {menu_title(action_error)}")
+        summary, *details = action_error.splitlines()
+        print(f"Останній збій · {menu_title(summary)}")
+        for detail in details:
+            if detail.strip():
+                print(f"• {menu_title(detail)}")
         print(f'Приховати повідомлення | bash="{executable}" param1=dismiss terminal=false refresh=true')
     for disk in disks.values():
         names = ", ".join(menu_title(volume.name) for volume in disk.volumes)
         label = f"{disk.identifier} · {names}" if names else disk.identifier
         if disk.unavailable:
             print(f"{label} · {disk.unavailable}")
+            continue
+        print(f'Просто витягти · {label} | bash="{executable}" '
+              f"param1=eject param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
+        blocked = cleanup_block_reason(disk)
+        if blocked:
+            print(f"Очищення недоступне · {label} · {menu_title(blocked)}")
         else:
-            for action, title in (("eject", "Просто витягти"), ("clean", "Очистити й витягти")):
-                print(f'{title} · {label} | bash="{executable}" '
-                      f"param1={action} param2={disk.identifier} param3={disk.token} "
-                      "terminal=false refresh=true")
+            print(f'Очистити й витягти · {label} | bash="{executable}" '
+                  f"param1=clean param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
 
 
 def confirm_cleanup(disk):
@@ -254,7 +295,7 @@ def selected_disk(identifier, token):
 
 def open_volume(volume, stack):
     mount = volume.mount
-    if os.path.dirname(mount) != "/Volumes" or not re.fullmatch(r"disk[0-9]+(?:s[0-9]+)*", volume.identifier):
+    if not supported_mount(volume):
         raise DiskError(f"Непідтримувана точка монтування: {mount}")
     info = diskutil("info", "-plist", volume.identifier)
     if info.get("MountPoint") != mount:
@@ -291,11 +332,12 @@ def remove_metadata(entry, directory_fd, device, *, include_appledouble):
         os.unlink(entry.name, dir_fd=directory_fd)
 
 
-def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=False, include_appledouble=False):
+def clean_directory(directory_fd, device, path, report, *, root_targets=(), remove_contents=False, include_appledouble=False):
     with os.scandir(directory_fd) as entries:
         children = list(entries)
 
     for entry in children:
+        child_path = os.path.join(path, entry.name)
         try:
             if not entry.is_dir(follow_symlinks=False):
                 if remove_contents:
@@ -309,6 +351,7 @@ def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=Fa
             if not remove_directory and (name.startswith(".") or name.endswith(PACKAGE_SUFFIXES)):
                 continue
             child_fd = os.open(entry.name, DIRECTORY_FLAGS, dir_fd=directory_fd)
+            previous_skips = report.skipped
             try:
                 if os.fstat(child_fd).st_dev != device:
                     if remove_directory:
@@ -318,22 +361,28 @@ def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=Fa
                     with os.scandir(child_fd) as entries:
                         if any(item.name == "no_log" for item in entries):
                             continue
-                clean_directory(child_fd, device, remove_contents=remove_directory, include_appledouble=include_appledouble)
+                clean_directory(child_fd, device, child_path, report, remove_contents=remove_directory,
+                                include_appledouble=include_appledouble)
             finally:
                 os.close(child_fd)
-            if remove_directory:
+            if remove_directory and report.skipped == previous_skips:
                 os.rmdir(entry.name, dir_fd=directory_fd)
         except FileNotFoundError:
             continue
+        except OSError as error:
+            if not isinstance(error, PermissionError) and error.errno not in {errno.EBUSY, errno.ENOTEMPTY}:
+                raise
+            report.add(child_path, error)
 
 
-def clean_volume(root_fd, mode):
+def clean_volume(root_fd, mode, path, report):
     root_targets = {".trashes"}
     if mode in {"extended", "maximum"}:
         root_targets.update(EXTENDED_DIRECTORIES)
     if mode == "maximum":
         root_targets.add(".temporaryitems")
-    clean_directory(root_fd, os.fstat(root_fd).st_dev, root_targets=root_targets, include_appledouble=(mode == "maximum"))
+    clean_directory(root_fd, os.fstat(root_fd).st_dev, path, report,
+                    root_targets=root_targets, include_appledouble=(mode == "maximum"))
 
 
 def eject_disk(identifier, token):
@@ -343,19 +392,31 @@ def eject_disk(identifier, token):
 
 def clean_and_eject(identifier, token):
     disk = selected_disk(identifier, token)
+    if not disk.volumes:
+        raise DiskError("Очищення недоступне: немає змонтованих томів.")
     mode = confirm_cleanup(disk)
     if mode == "cancel":
         return False
 
     disk = selected_disk(identifier, token)
+    report = CleanupReport()
     with ExitStack() as stack:
         roots = [open_volume(volume, stack) for volume in disk.volumes]
         selected_disk(identifier, token)
         for volume, root in zip(disk.volumes, roots):
             try:
-                clean_volume(root, mode)
+                clean_volume(root, mode, volume.mount, report)
+            except PermissionError as error:
+                report.add(volume.mount, error)
             except (DiskError, OSError, RecursionError) as error:
                 raise DiskError(f"Очищення тому {volume.name}: {error}") from error
+
+    if report.skipped:
+        details = "\n".join(report.examples)
+        raise DiskError(
+            f"Очищення {identifier} неповне. Пропущено об’єктів: {report.skipped}. "
+            f"Щоб витягти диск, вибери «Просто витягти».\n{details}"
+        )
 
     try:
         eject_disk(identifier, token)
