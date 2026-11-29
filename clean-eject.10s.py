@@ -13,16 +13,22 @@ import subprocess
 import sys
 from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 DISKUTIL = "/usr/sbin/diskutil"
 EXTENDED_DIRECTORIES = frozenset({".spotlight-v100", ".fseventsd", ".documentrevisions-v100"})
+APPLEDOUBLE_MAGIC = bytes.fromhex("00051607")
 PACKAGE_SUFFIXES = (".app", ".bundle", ".framework", ".kext", ".pkg", ".plugin", ".photoslibrary", ".rtfd")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class DiskError(Exception):
     pass
+
+
+OPERATION_ERRORS = (DiskError, OSError, subprocess.SubprocessError, ValueError, KeyError)
 
 
 @dataclass(frozen=True)
@@ -121,13 +127,67 @@ def menu_title(value):
     return " ".join(value.replace("|", "｜").splitlines())
 
 
-def show_menu():
-    disks = discover()
-    if not disks:
+def action_error_path():
+    cache = os.environ.get("SWIFTBAR_PLUGIN_CACHE_PATH")
+    return Path(cache) / "last-action-error.txt" if cache else None
+
+
+def read_action_error():
+    path = action_error_path()
+    if path is None:
+        return ""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as error:
+        print(error, file=sys.stderr)
+        return ""
+
+
+def save_action_error(message):
+    path = action_error_path()
+    if path is None:
         return
-    print("⏏")
+    temporary = None
+    try:
+        if message is None:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(message)
+        temporary.replace(path)
+    except OSError as error:
+        print(error, file=sys.stderr)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as error:
+                print(error, file=sys.stderr)
+
+
+def show_menu():
+    action_error = read_action_error()
+    discovery_error = ""
+    try:
+        disks = discover()
+    except OPERATION_ERRORS as error:
+        discovery_error = str(error) or type(error).__name__
+        print(discovery_error, file=sys.stderr)
+        disks = {}
+    if not disks and not discovery_error and not action_error:
+        return
+    print("⚠ ⏏" if discovery_error or action_error else "⏏")
     print("---")
     executable = os.path.abspath(__file__)
+    if discovery_error:
+        print(f"Не вдалося виявити зовнішні диски. {menu_title(discovery_error)}")
+    if action_error:
+        print(f"Останній збій · {menu_title(action_error)}")
+        print(f'Приховати повідомлення | bash="{executable}" param1=dismiss terminal=false refresh=true')
     for disk in disks.values():
         names = ", ".join(menu_title(volume.name) for volume in disk.volumes)
         label = f"{disk.identifier} · {names}" if names else disk.identifier
@@ -146,17 +206,19 @@ def confirm_cleanup(disk):
         f"Диск {disk.identifier}\n{listing}\n\n"
         "Стандартне очищення видалить .DS_Store та остаточно спорожнить кошик.\n\n"
         "Розширене також видалить індекс Spotlight, історію змін файлів "
-        "і попередні версії документів на цих томах."
+        "і попередні версії документів.\n\n"
+        "Максимальне також видалить AppleDouble і .TemporaryItems. "
+        "Можна втратити метадані Mac-файлів і незбережені дані. "
+        "Перед вибором закрий програми, які працюють із цими томами."
     )
     script = """
 on run argv
-    try
-        set choice to button returned of (display dialog (item 1 of argv) with title "Очистити й витягти" buttons {"Скасувати", "Стандартне", "Розширене"} default button "Скасувати" cancel button "Скасувати")
-        if choice is "Розширене" then return "extended"
-        return "standard"
-    on error number -128
-        return "cancel"
-    end try
+    set choices to {"Стандартне", "Розширене", "Максимальне"}
+    set chosen to choose from list choices with title "Очистити й витягти" with prompt (item 1 of argv) OK button name "Очистити й витягти" cancel button name "Скасувати"
+    if chosen is false then return "cancel"
+    if item 1 of chosen is "Стандартне" then return "standard"
+    if item 1 of chosen is "Розширене" then return "extended"
+    if item 1 of chosen is "Максимальне" then return "maximum"
 end run
 """
     result = subprocess.run(
@@ -164,7 +226,7 @@ end run
         input=script, text=True, capture_output=True, check=True,
     )
     response = result.stdout.strip()
-    if response not in {"standard", "extended", "cancel"}:
+    if response not in {"standard", "extended", "maximum", "cancel"}:
         raise DiskError("Не вдалося прочитати підтвердження очищення.")
     return response
 
@@ -210,18 +272,26 @@ def open_volume(volume, stack):
     return fd
 
 
-def remove_finder_cache(entry, directory_fd, device):
-    if entry.name != ".DS_Store":
+def remove_metadata(entry, directory_fd, device, *, include_appledouble):
+    appledouble = entry.name.startswith("._")
+    if entry.name != ".DS_Store" and not (include_appledouble and appledouble):
         return
     info = entry.stat(follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or info.st_dev != device:
         return
+    if appledouble:
+        fd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        try:
+            if not os.path.samestat(info, os.fstat(fd)) or os.read(fd, 4) != APPLEDOUBLE_MAGIC:
+                return
+        finally:
+            os.close(fd)
     current = os.stat(entry.name, dir_fd=directory_fd, follow_symlinks=False)
     if os.path.samestat(info, current):
         os.unlink(entry.name, dir_fd=directory_fd)
 
 
-def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=False):
+def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=False, include_appledouble=False):
     with os.scandir(directory_fd) as entries:
         children = list(entries)
 
@@ -231,7 +301,7 @@ def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=Fa
                 if remove_contents:
                     os.unlink(entry.name, dir_fd=directory_fd)
                 else:
-                    remove_finder_cache(entry, directory_fd, device)
+                    remove_metadata(entry, directory_fd, device, include_appledouble=include_appledouble)
                 continue
 
             name = entry.name.lower()
@@ -248,7 +318,7 @@ def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=Fa
                     with os.scandir(child_fd) as entries:
                         if any(item.name == "no_log" for item in entries):
                             continue
-                clean_directory(child_fd, device, remove_contents=remove_directory)
+                clean_directory(child_fd, device, remove_contents=remove_directory, include_appledouble=include_appledouble)
             finally:
                 os.close(child_fd)
             if remove_directory:
@@ -257,11 +327,13 @@ def clean_directory(directory_fd, device, *, root_targets=(), remove_contents=Fa
             continue
 
 
-def clean_volume(root_fd, *, extended=False):
+def clean_volume(root_fd, mode):
     root_targets = {".trashes"}
-    if extended:
+    if mode in {"extended", "maximum"}:
         root_targets.update(EXTENDED_DIRECTORIES)
-    clean_directory(root_fd, os.fstat(root_fd).st_dev, root_targets=root_targets)
+    if mode == "maximum":
+        root_targets.add(".temporaryitems")
+    clean_directory(root_fd, os.fstat(root_fd).st_dev, root_targets=root_targets, include_appledouble=(mode == "maximum"))
 
 
 def eject_disk(identifier, token):
@@ -273,7 +345,7 @@ def clean_and_eject(identifier, token):
     disk = selected_disk(identifier, token)
     mode = confirm_cleanup(disk)
     if mode == "cancel":
-        return
+        return False
 
     disk = selected_disk(identifier, token)
     with ExitStack() as stack:
@@ -281,35 +353,51 @@ def clean_and_eject(identifier, token):
         selected_disk(identifier, token)
         for volume, root in zip(disk.volumes, roots):
             try:
-                clean_volume(root, extended=(mode == "extended"))
+                clean_volume(root, mode)
             except (DiskError, OSError, RecursionError) as error:
                 raise DiskError(f"Очищення тому {volume.name}: {error}") from error
 
-    eject_disk(identifier, token)
+    try:
+        eject_disk(identifier, token)
+    except OPERATION_ERRORS as error:
+        raise DiskError(f"Очищення {identifier} завершено. Витягти диск не вдалося. {error}") from error
+    return True
+
+
+def run_action(arguments):
+    with open(__file__, "rb") as plugin:
+        try:
+            fcntl.flock(plugin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise DiskError("Дочекайся завершення поточної дії.") from error
+        if arguments == ["dismiss"]:
+            save_action_error(None)
+            return
+        if len(arguments) != 3 or arguments[0] not in {"clean", "eject"}:
+            raise DiskError("Запусти дію з меню SwiftBar.")
+        action, identifier, token = arguments
+        try:
+            if action == "clean":
+                if not clean_and_eject(identifier, token):
+                    return
+            else:
+                eject_disk(identifier, token)
+        except OPERATION_ERRORS as error:
+            save_action_error(str(error) or type(error).__name__)
+            raise
+        else:
+            save_action_error(None)
 
 
 def main():
+    if len(sys.argv) == 1:
+        show_menu()
+        return 0
     try:
-        if len(sys.argv) == 1:
-            show_menu()
-        elif len(sys.argv) == 4 and sys.argv[1] in {"clean", "eject"}:
-            action, identifier, token = sys.argv[1:]
-            with open(__file__, "rb") as plugin:
-                try:
-                    fcntl.flock(plugin, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise DiskError("Дочекайся завершення поточної дії.") from error
-                if action == "clean":
-                    clean_and_eject(identifier, token)
-                else:
-                    eject_disk(identifier, token)
-        else:
-            raise DiskError("Запусти дію з меню SwiftBar.")
-    except (DiskError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-        message = str(error)
+        run_action(sys.argv[1:])
+    except OPERATION_ERRORS as error:
+        message = str(error) or type(error).__name__
         print(message, file=sys.stderr)
-        if len(sys.argv) == 1:
-            return 0
         try:
             show_error(message)
         except (OSError, subprocess.SubprocessError) as dialog_error:
