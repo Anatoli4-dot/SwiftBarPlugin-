@@ -19,6 +19,7 @@ from tempfile import NamedTemporaryFile
 
 
 DISKUTIL = "/usr/sbin/diskutil"
+MDUTIL = "/usr/bin/mdutil"
 EXTENDED_DIRECTORIES = frozenset({".spotlight-v100", ".fseventsd", ".documentrevisions-v100"})
 APPLEDOUBLE_MAGIC = bytes.fromhex("00051607")
 PACKAGE_SUFFIXES = (".app", ".bundle", ".framework", ".kext", ".pkg", ".plugin", ".photoslibrary", ".rtfd")
@@ -239,6 +240,8 @@ def show_menu():
         else:
             print(f'Очистити й витягти · {label} | bash="{executable}" '
                   f"param1=clean param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
+            print(f'Вимкнути індексацію Spotlight · {label} | bash="{executable}" '
+                  f"param1=spotlight-off param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
 
 
 def confirm_cleanup(disk):
@@ -272,14 +275,16 @@ end run
     return response
 
 
-def show_error(message):
+def show_message(message, *, warning=False):
     script = """
 on run argv
-    display dialog (item 1 of argv) with title "Clean and Eject" buttons {"OK"} default button "OK" with icon caution
+    set dialogIcon to note
+    if item 2 of argv is "warning" then set dialogIcon to caution
+    display dialog (item 1 of argv) with title "Clean and Eject" buttons {"OK"} default button "OK" with icon dialogIcon
 end run
 """
     subprocess.run(
-        ["/usr/bin/osascript", "-", message],
+        ["/usr/bin/osascript", "-", message, "warning" if warning else "notice"],
         input=script, text=True, capture_output=True, check=True,
     )
 
@@ -394,6 +399,47 @@ def eject_disk(identifier, token):
     diskutil("eject", identifier, plist=False)
 
 
+def mdutil(mount, *arguments):
+    result = subprocess.run(
+        [MDUTIL, *arguments, mount], capture_output=True, text=True, errors="replace",
+        env={**os.environ, "LC_ALL": "C"}, timeout=30,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise DiskError(detail or f"mdutil завершився з кодом {result.returncode}.")
+    return result.stdout.strip()
+
+
+def disable_spotlight(identifier, token):
+    disk = selected_disk(identifier, token)
+    if not disk.volumes:
+        raise DiskError("Немає змонтованих томів для зміни індексації Spotlight.")
+    disabled = []
+    failures = []
+    with ExitStack() as stack:
+        for volume in disk.volumes:
+            open_volume(volume, stack)
+        for volume in disk.volumes:
+            selected_disk(identifier, token)
+            try:
+                output = mdutil(volume.mount, "-i", "off")
+                status = mdutil(volume.mount, "-s")
+                if not any(line.strip() in {"Indexing disabled.", "Indexing and searching disabled."}
+                           for line in status.splitlines()):
+                    raise DiskError(output or status or "macOS не підтвердила вимкнення індексації.")
+            except OPERATION_ERRORS as error:
+                failures.append(f"{volume.name}: {error}")
+            else:
+                disabled.append(volume.name)
+    message = ""
+    if disabled:
+        message = "Індексацію Spotlight вимкнено на томах:\n" + "\n".join(disabled)
+    if failures:
+        failure_message = "Не вдалося вимкнути індексацію Spotlight:\n" + "\n".join(failures)
+        raise DiskError(f"{message}\n\n{failure_message}" if message else failure_message)
+    return message + "\n\nУже створена папка індексу може залишитися на диску."
+
+
 def clean_and_eject(identifier, token):
     disk = selected_disk(identifier, token)
     if not disk.volumes:
@@ -430,6 +476,7 @@ def clean_and_eject(identifier, token):
 
 
 def run_action(arguments):
+    message = ""
     with open(__file__, "rb") as plugin:
         try:
             fcntl.flock(plugin, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -438,13 +485,15 @@ def run_action(arguments):
         if arguments == ["dismiss"]:
             save_action_error(None)
             return
-        if len(arguments) != 3 or arguments[0] not in {"clean", "eject"}:
+        if len(arguments) != 3 or arguments[0] not in {"clean", "eject", "spotlight-off"}:
             raise DiskError("Запусти дію з меню SwiftBar.")
         action, identifier, token = arguments
         try:
             if action == "clean":
                 if not clean_and_eject(identifier, token):
                     return
+            elif action == "spotlight-off":
+                message = disable_spotlight(identifier, token)
             else:
                 eject_disk(identifier, token)
         except OPERATION_ERRORS as error:
@@ -452,6 +501,11 @@ def run_action(arguments):
             raise
         else:
             save_action_error(None)
+    if message:
+        try:
+            show_message(message)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(error, file=sys.stderr)
 
 
 def main():
@@ -464,7 +518,7 @@ def main():
         message = str(error) or type(error).__name__
         print(message, file=sys.stderr)
         try:
-            show_error(message)
+            show_message(message, warning=True)
         except (OSError, subprocess.SubprocessError) as dialog_error:
             print(dialog_error, file=sys.stderr)
         return 1
