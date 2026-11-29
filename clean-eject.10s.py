@@ -240,8 +240,25 @@ def show_menu():
         else:
             print(f'Очистити й витягти · {label} | bash="{executable}" '
                   f"param1=clean param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
-            print(f'Вимкнути індексацію Spotlight · {label} | bash="{executable}" '
-                  f"param1=spotlight-off param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
+            show_spotlight_item(disk, label, executable)
+
+
+def show_spotlight_item(disk, label, executable):
+    try:
+        enabled_count = sum(spotlight_indexing_enabled(volume.mount) for volume in disk.volumes)
+    except OPERATION_ERRORS as error:
+        print(f"Стан індексації Spotlight невідомий · {label} · {menu_title(str(error))}")
+        return
+
+    if enabled_count == 0:
+        title, action = "Увімкнути індексацію Spotlight", "spotlight-on"
+    elif enabled_count == len(disk.volumes):
+        title, action = "Вимкнути індексацію Spotlight", "spotlight-off"
+    else:
+        title, action = "Вимкнути індексацію Spotlight на всіх томах", "spotlight-off"
+        label += f" · увімкнено на {enabled_count} з {len(disk.volumes)} томів"
+    print(f'{title} · {label} | bash="{executable}" '
+          f"param1={action} param2={disk.identifier} param3={disk.token} terminal=false refresh=true")
 
 
 def confirm_cleanup(disk):
@@ -400,10 +417,10 @@ def eject_disk(identifier, token):
     diskutil("eject", identifier, plist=False)
 
 
-def mdutil(mount, *arguments):
+def mdutil(mount, *arguments, timeout=30):
     result = subprocess.run(
         [MDUTIL, *arguments, mount], capture_output=True, text=True, errors="replace",
-        env={**os.environ, "LC_ALL": "C"}, timeout=30,
+        env={**os.environ, "LC_ALL": "C"}, timeout=timeout,
     )
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()
@@ -411,11 +428,20 @@ def mdutil(mount, *arguments):
     return result.stdout.strip()
 
 
-def disable_spotlight(identifier, token):
+def spotlight_indexing_enabled(mount):
+    status = mdutil(mount, "-s", timeout=3)
+    for line in status.splitlines():
+        match = re.fullmatch(r"Indexing (?:and searching )?(enabled|disabled)\..*", line.strip())
+        if match:
+            return match.group(1) == "enabled"
+    raise DiskError(status or "macOS не повідомила стан індексації.")
+
+
+def set_spotlight_indexing(identifier, token, *, enabled):
     disk = selected_disk(identifier, token)
     if not disk.volumes:
         raise DiskError("Немає змонтованих томів для зміни індексації Spotlight.")
-    disabled = []
+    completed = []
     failures = []
     with ExitStack() as stack:
         for volume in disk.volumes:
@@ -423,22 +449,25 @@ def disable_spotlight(identifier, token):
         for volume in disk.volumes:
             selected_disk(identifier, token)
             try:
-                output = mdutil(volume.mount, "-i", "off")
-                status = mdutil(volume.mount, "-s")
-                if not any(line.strip() in {"Indexing disabled.", "Indexing and searching disabled."}
-                           for line in status.splitlines()):
-                    raise DiskError(output or status or "macOS не підтвердила вимкнення індексації.")
+                if spotlight_indexing_enabled(volume.mount) != enabled:
+                    output = mdutil(volume.mount, "-i", "on" if enabled else "off")
+                    if spotlight_indexing_enabled(volume.mount) != enabled:
+                        raise DiskError(output or "macOS не підтвердила зміну стану індексації.")
             except OPERATION_ERRORS as error:
                 failures.append(f"{volume.name}: {error}")
             else:
-                disabled.append(volume.name)
+                completed.append(volume.name)
     message = ""
-    if disabled:
-        message = "Індексацію Spotlight вимкнено на томах:\n" + "\n".join(disabled)
+    if completed:
+        state = "увімкнено" if enabled else "вимкнено"
+        message = f"Індексацію Spotlight {state} на томах\n" + "\n".join(completed)
     if failures:
-        failure_message = "Не вдалося вимкнути індексацію Spotlight:\n" + "\n".join(failures)
+        operation = "увімкнути" if enabled else "вимкнути"
+        failure_message = f"Не вдалося {operation} індексацію Spotlight\n" + "\n".join(failures)
         raise DiskError(f"{message}\n\n{failure_message}" if message else failure_message)
-    return message + "\n\nУже створена папка індексу може залишитися на диску."
+    if not enabled:
+        message += "\n\nУже створена папка індексу може залишитися на диску."
+    return message
 
 
 def clean_and_eject(identifier, token):
@@ -486,17 +515,17 @@ def run_action(arguments):
         if arguments == ["dismiss"]:
             save_action_error(None)
             return
-        if len(arguments) != 3 or arguments[0] not in {"clean", "eject", "spotlight-off"}:
+        if len(arguments) != 3 or arguments[0] not in {"clean", "eject", "spotlight-on", "spotlight-off"}:
             raise DiskError("Запусти дію з меню SwiftBar.")
         action, identifier, token = arguments
         try:
             if action == "clean":
                 if not clean_and_eject(identifier, token):
                     return
-            elif action == "spotlight-off":
-                message = disable_spotlight(identifier, token)
-            else:
+            elif action == "eject":
                 eject_disk(identifier, token)
+            else:
+                message = set_spotlight_indexing(identifier, token, enabled=(action == "spotlight-on"))
         except OPERATION_ERRORS as error:
             save_action_error(str(error) or type(error).__name__)
             raise
