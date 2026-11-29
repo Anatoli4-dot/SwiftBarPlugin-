@@ -53,10 +53,10 @@ class CleanupReport:
     skipped: int = 0
     examples: list[str] = field(default_factory=list)
 
-    def add(self, path, error):
+    def add(self, path, reason):
         self.skipped += 1
         if len(self.examples) < 4:
-            self.examples.append(f"{path}: {error.strerror or error}")
+            self.examples.append(f"{path}: {reason}")
 
 
 def diskutil(*arguments, plist=True):
@@ -372,7 +372,12 @@ def clean_directory(directory_fd, device, path, report, *, root_targets=(), remo
         except OSError as error:
             if not isinstance(error, PermissionError) and error.errno not in {errno.EBUSY, errno.ENOTEMPTY}:
                 raise
-            report.add(child_path, error)
+            reason = error.strerror or str(error)
+            name = entry.name.lower()
+            if name == ".spotlight-v100" and name in root_targets and isinstance(error, PermissionError):
+                reason = ("macOS заблокувала доступ до індексу Spotlight. "
+                          "Для штатного видалення потрібні права адміністратора.")
+            report.add(child_path, reason)
 
 
 def clean_volume(root_fd, mode, path, report):
@@ -407,7 +412,7 @@ def clean_and_eject(identifier, token):
             try:
                 clean_volume(root, mode, volume.mount, report)
             except PermissionError as error:
-                report.add(volume.mount, error)
+                report.add(volume.mount, error.strerror or str(error))
             except (DiskError, OSError, RecursionError) as error:
                 raise DiskError(f"Очищення тому {volume.name}: {error}") from error
 
