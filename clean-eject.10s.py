@@ -379,8 +379,9 @@ def clean_directory(directory_fd, device, path, report, *, root_targets=(), remo
                 raise
             reason = error.strerror or str(error)
             name = entry.name.lower()
-            if name == ".spotlight-v100" and name in root_targets and isinstance(error, PermissionError):
-                reason = "macOS заблокувала доступ SwiftBar до індексу Spotlight. Індекс залишився на диску."
+            if error.errno == errno.EPERM and name in root_targets and name in {".spotlight-v100", ".trashes"}:
+                reason = ("macOS заблокувала доступ SwiftBar до цієї папки. "
+                          "Перевір «Повний доступ до диска» для SwiftBar.")
             report.add(child_path, reason)
 
 
